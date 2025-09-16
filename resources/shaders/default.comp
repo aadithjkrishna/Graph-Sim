@@ -1,0 +1,92 @@
+﻿#version 460 core
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(rgba32f, binding = 0) uniform image2D imgOutput;
+
+layout(location = 0) uniform vec3 camPos;
+layout(location = 1) uniform vec3 camForward;
+layout(location = 2) uniform vec3 camRight;
+layout(location = 3) uniform vec3 camUp;
+layout(location = 4) uniform float fov;
+layout(location = 5) uniform float aspectRatio;
+layout(location = 6) uniform float t;
+
+struct Sphere {
+    vec3 center;
+    float radius;
+    vec3 color;
+    float reflectivity;
+};
+
+layout(std430, binding = 1) buffer Scene {
+    Sphere spheres[];
+};
+
+vec3 traceRay(vec3 ro, vec3 rd) {
+    vec3 color = vec3(0.0);
+    vec3 throughput = vec3(1.0);
+
+    for (int bounce = 0; bounce < 30; ++bounce) {
+        float closest = 1e20;
+        int hitIndex = -1;
+        float tHit = -1.0;
+
+        // Find closest sphere
+        for (int i = 0; i < spheres.length(); ++i) {
+            Sphere s = spheres[i];
+            vec3 oc = ro - s.center;
+            float b = dot(oc, rd);
+            float c = dot(oc, oc) - s.radius * s.radius;
+            float h = b * b - c;
+            if (h > 0.0) {
+                h = sqrt(h);
+                float t = -b - h;
+                if (t > 0.001 && t < closest) {
+                    closest = t;
+                    hitIndex = i;
+                    tHit = t;
+                }
+            }
+        }
+
+        if (hitIndex == -1)
+            break; // No hit
+
+        float moveX = 5.0f * sin(t);
+        float moveY = 5.0f * cos(t);
+        float moveZ = 5.0f * sin(t);
+
+        Sphere s = spheres[hitIndex];
+        vec3 hitPoint = ro + rd * tHit;
+        vec3 normal = normalize(hitPoint - s.center);
+        vec3 lightDir = normalize(vec3(moveX, moveY, moveZ));
+        float diff = max(dot(normal, lightDir), 0.0);
+
+        color += throughput * s.color * diff;
+
+        // Prepare reflection ray
+        throughput *= s.reflectivity;
+        ro = hitPoint + normal * 0.001; // offset to avoid self-hit
+        rd = reflect(rd, normal);
+    }
+
+    return color;
+}
+
+void main() {
+    ivec2 pixelCoord = ivec2(gl_GlobalInvocationID.xy);
+    vec2 resolution = vec2(gl_NumWorkGroups.xy * gl_WorkGroupSize.xy);
+    vec2 uv = (vec2(pixelCoord) + 0.5) / resolution;
+    vec2 screen = uv * 2.0 - 1.0;
+
+    float scale = tan(radians(fov * 0.5));
+    screen.x *= aspectRatio * scale;
+    screen.y *= scale;
+
+    vec3 rayDir = normalize(camForward + screen.x * camRight + screen.y * camUp);
+    vec3 rayOrigin = camPos;
+
+    vec3 color = traceRay(rayOrigin, rayDir);
+    imageStore(imgOutput, pixelCoord, vec4(color, 1.0));
+}

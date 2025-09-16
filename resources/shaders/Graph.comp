@@ -1,0 +1,184 @@
+﻿#version 460 core
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(rgba32f, binding = 0) uniform image2D imgOutput;
+
+layout(location = 0) uniform float t;
+layout(location = 1) uniform vec2 pos;
+layout(location = 2) uniform bool clearCanvas;
+layout(location = 3) uniform bool leftButton;
+//layout(location = 4) uniform int pointCount;
+//layout(location = 5) uniform int edgeCount;
+
+struct Point {
+    vec2 coords;
+    ivec2 padding;
+    vec4 color;
+};
+
+struct Edge {
+    ivec2 connection;
+};
+
+layout(std430, binding = 1) buffer PointsBuffer {
+    Point points[];
+};
+
+layout(std430, binding = 2) buffer EdgesBuffer  {
+    Edge edges[];
+};
+
+// Converts logical grid coords → pixel coords
+vec2 toPixelCoord(vec2 gridCoord, vec2 resolution, float spacingPixels) {
+    return gridCoord * spacingPixels + resolution / 2.0;
+}
+
+// Converts logical grid coords → UV coords
+vec2 toUV(vec2 gridCoord, vec2 resolution, float spacingPixels) {
+    return toPixelCoord(gridCoord, resolution, spacingPixels) / resolution;
+}
+
+float distanceToSegment(vec2 p, vec2 a, vec2 b) {
+    vec2 pa = p - a;
+    vec2 ba = b - a;
+    float h = clamp(dot(pa, ba) / dot(ba, ba), 0.0, 1.0);
+    return length(pa - ba * h);
+}
+
+vec4 blend(vec4 base, vec4 overlay) {
+    float alpha = overlay.a;
+    return mix(base, overlay, alpha);
+}
+
+vec4 encodeGrid(vec2 g, vec2 minGrid, vec2 maxGrid)
+{
+    // Normalise grid indices to 0‒1 range for display
+    vec2 span    = maxGrid - minGrid;
+    vec2 t       = (g - minGrid) / span;   // 0‒1
+    return vec4(t, 0.0, 1.0);              // R=x, G=y
+}
+
+void snapToGrid(inout vec4 color, ivec2 texelCoord, vec2 pos, vec2 resolution, float spacing, bool leftClick) {
+    if (!leftClick) return;
+
+    // Convert normalized mouse position to pixel coordinates
+    vec2 pixelMouse = pos * resolution;
+
+    // Snap to the nearest grid line
+    vec2 snapped = round(pixelMouse / spacing) * spacing;
+
+    // Draw a circle centered at the snapped position
+    float radius = 5.0;
+    float dist = length(vec2(texelCoord) - snapped);
+
+    if (dist <= radius) {
+        color = vec4(0.0, 0.0, 0.0, 1.0); // Black point
+    }
+}
+
+void colorGrid(inout vec4 color, vec2 g)
+{
+    if (g.x == 0 && g.y == 0)
+        color = blend(color, vec4(1.0, 1.0, 0.0, 1.0));   // highlight (2,5)
+}
+
+void drawGrid(inout vec4 color, ivec2 texelCoord, float spacingPixels, float thicknessPixels) {
+    if (mod(float(texelCoord.x), spacingPixels) < thicknessPixels ||
+        mod(float(texelCoord.y), spacingPixels) < thicknessPixels) {
+        color = blend(color, vec4(0.0, 0.0, 0.0, 1.0)); // Black grid lines
+    }
+}
+
+void drawPoints(inout vec4 color, vec2 uv, vec2 resolution, float spacingPixels, int radiusPixels) {
+    float aspect = resolution.x / resolution.y;
+    float radius = radiusPixels / resolution.y;
+
+    for (int i = 0; i < points.length(); i++) {
+        vec2 pixelCoord = toPixelCoord(points[i].coords, resolution, spacingPixels);
+        vec2 uvPos = pixelCoord / resolution;
+
+        vec2 delta = uv - uvPos;
+        delta.x *= aspect;
+
+        float d = length(delta);
+        if (d < radius) {
+            color = blend(color, points[i].color);
+        }
+    }
+}
+
+void drawCenterLines(inout vec4 color, vec2 uv) {
+    if (abs(uv.x - 0.5) < 0.001 || abs(uv.y - 0.5) < 0.001) {
+        color = blend(color, vec4(0.0, 1.0, 0.0, 1.0)); // Green center axes
+    }
+}
+
+void drawBrush(inout vec4 color, vec2 uv, vec2 pos, vec2 resolution, bool leftButton) {
+    if (!leftButton) return;
+
+    float aspect = resolution.x / resolution.y;
+    vec2 delta = uv - pos;
+    delta.x *= aspect;
+
+    float d = length(delta);
+    float radius = 16.0 / resolution.y;
+
+    if (d < radius) {
+        color = blend(color, vec4(0.0, 0.0, 1.0, 1.0)); // Blue brush circle
+    }
+}
+
+void drawLine(inout vec4 color, vec2 uv, vec2 resolution, float spacingPixels, vec2 A, vec2 B) {
+    vec2 pixelA = toPixelCoord(A, resolution, spacingPixels) / resolution;
+    vec2 pixelB = toPixelCoord(B, resolution, spacingPixels) / resolution;
+
+    // Correct for aspect ratio
+    float aspect = resolution.x / resolution.y;
+    vec2 uvAspect = vec2(uv.x * aspect, uv.y);
+    vec2 aAspect = vec2(pixelA.x * aspect, pixelA.y);
+    vec2 bAspect = vec2(pixelB.x * aspect, pixelB.y);
+
+    float d = distanceToSegment(uvAspect, aAspect, bAspect);
+    float thicknessPixels = 2.0;
+    float thickness = thicknessPixels / resolution.y;
+
+
+    if (d < thickness) {
+        color = blend(color, vec4(1.0, 0.0, 0.0, 1.0));
+    }
+}
+
+void main() {
+    ivec2 texelCoord = ivec2(gl_GlobalInvocationID.xy);
+    vec2 resolution = vec2(gl_NumWorkGroups.xy * gl_WorkGroupSize.xy);
+    vec2 uv = vec2(texelCoord) / resolution;
+
+    if (clearCanvas) {
+        imageStore(imgOutput, texelCoord, vec4(1.0));
+        return;
+    }
+
+    vec4 color = imageLoad(imgOutput, texelCoord);
+
+    const float spacing = 60.0; // Pixels per grid unit
+
+    vec2 gridCoord = floor((vec2(texelCoord) - resolution*0.5) / spacing);
+
+    // colorGrid(color, gridCoord);
+
+    drawCenterLines(color, uv);
+    drawGrid(color, texelCoord, spacing, 1.0);
+    drawPoints(color, uv, resolution, spacing, 12);
+    // drawBrush(color, uv, pos, resolution, leftButton);
+    // snapToGrid(color, texelCoord, pos, resolution, spacing, leftButton);
+
+    for (int i = 0; i < edges.length(); i++) {
+        drawLine(color, uv, resolution, spacing, points[edges[i].connection.x].coords, points[edges[i].connection.y].coords);
+    }
+
+    // vec2 g = floor((vec2(texelCoord) - resolution*0.5) / spacing);
+    // color  = encodeGrid(g, vec2(-16,-9), vec2(15,8));
+
+    imageStore(imgOutput, texelCoord, color);
+}
